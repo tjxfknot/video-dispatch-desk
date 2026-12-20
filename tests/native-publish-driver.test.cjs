@@ -61,7 +61,7 @@ test('两平台原生执行器在隔离页面完成真实控件流程，外部�
    return route.fulfill({contentType:'text/html; charset=utf-8',body:twoBodies && request.url()===config.upload?body+twoBodyScript:body});
   });
   let entryPage;if(reuseEntry){entryPage=await context.newPage();await entryPage.goto(existingEditor?config.upload:config.entry);if(existingEditor)await entryPage.locator('input[placeholder="填写标题"]').fill('不应覆盖的编辑内容');}
-  const publisher=createNativePublisher({context,platform,allowSubmit,entryPage,verifyIdentity,diagnosticsRoot,getPageDiagnostics:()=>{if(diagnosticThrows)throw new Error('synthetic diagnostic unavailable');return null;},onVerifyFiles:async()=>{},waitMs:1500,coverWaitMs,...((initialBlank||missingInput)?{entryWaitMs:250}:{}),uploadWaitMs});
+  const publisher=createNativePublisher({context,platform,allowSubmit,entryPage,verifyIdentity,diagnosticsRoot,getPageDiagnostics:()=>{if(diagnosticThrows)throw new Error('synthetic diagnostic unavailable');return null;},onVerifyFiles:async()=>{},waitMs:1500,coverWaitMs,uploadWaitMs});
   return {context,publisher,job,requests,steps,entryPage};
  }
  for(const platform of Object.keys(NATIVE_CONFIG))await t.test(`${platform}上传、标题正文话题回读、仅一次提交与只读结果查询`,async()=>{
