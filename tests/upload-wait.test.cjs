@@ -115,3 +115,14 @@ test('页面有两层 body（视频号助手）时，上传进度只读视频控
     assert.equal((await surface.read({mode:'native',before:{sources:[],completeMarkers:0}})).lost,true,name);
   }
 });
+
+test('视频号纯文字百分比延长有效等待，百分比本身不能证明上传完成',async()=>{
+ const read=text=>readUploadSnapshot({isConnected:true,innerText:text,querySelectorAll:()=>[]},{mode:'tencent'});
+ assert.equal(read('标题增长 99%').percent,null);
+ assert.equal(read('上传中 40.5%').percent,40.5);
+ assert.equal(read('正在上传 100%').complete,false);
+ const c=clock();
+ const last=await waitForVideoUpload({...c,pollMs:1000,idleMs:3000,maxMs:10000,
+   read:async()=>read(c.now()>=6000?'上传成功':'上传中 '+c.now()/100+'%')});
+ assert.equal(last.complete,true);assert.equal(c.now(),6000);
+});

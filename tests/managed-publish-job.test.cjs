@@ -92,3 +92,14 @@ test('定时发布：抖音在平台范围内可以建任务并带上定时；�
  assert.throws(()=>buildManagedJob({...draft,schedule:schedule(60)},state,stat),/抖音要求定时时间在2小时之后/);
  assert.throws(()=>buildManagedJob({...draft,schedule:schedule(15*1440)},state,stat),/只能定时到14天内/);
 });
+
+test('专属浏览器接受 2 GiB 以内视频，封面仍限制为 20 MiB',()=>{
+ const {draft,state}=fixture();
+ const stat=path=>({isFile:()=>true,size:state.assets.find(a=>a.path===path).size,mtimeMs:1});
+ draft.video.size=2*1024**3;
+ assert.doesNotThrow(()=>buildManagedJob(draft,state,stat));
+ draft.video.size++;
+ assert.throws(()=>buildManagedJob(draft,state,stat),/2GB/);
+ draft.video.size=10;draft.covers.portrait.size=20*1024**2+1;
+ assert.throws(()=>buildManagedJob(draft,state,stat),/20MB/);
+});

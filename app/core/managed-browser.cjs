@@ -170,7 +170,10 @@ class ManagedBrowsers {
     try {
       if (!this.current(s)) { this.stopWatch(s); s.candidate = null; return this.set(s, 'error', '老师归属或绑定已变更，请关闭原窗口后重新连接。'); }
       if (options.passive && Date.now() - s.startedAt > (['awaiting_login','login_required'].includes(s.state) ? this.candidateMs : this.checkingMs)) {
-        const message = '本次自动检查已停止，原绑定和登录窗口保留；登录完成后可手动检查一次。';
+        const needsLogin = ['awaiting_login','login_required'].includes(s.state);
+        const message = s.platform !== 'tencent' ? '本次自动检查已停止，原绑定和登录窗口保留；登录完成后可手动检查一次。'
+          : needsLogin ? '视频号等待登录已超时。请在该账号的专属窗口完成扫码，再手动检查账号。'
+          : '视频号主页加载超时，未能核对账号。请检查网络或代理，待主页加载后再检查，无需解绑。';
         s.verifiedAt = 0; s.candidate = null;
         this.checks.set(s.accountId, { accountId:s.accountId, state:'unverifiable', message });
         return this.set(s, 'unverifiable', message);
@@ -193,7 +196,9 @@ class ManagedBrowsers {
         s.candidate = null; s.verifiedAt = 0;
         const bound = !!this.account(s.accountId).binding;
         if (bound && observation.state === 'awaiting_login') {
-          const message = '平台已退回登录页，请在原专属浏览器重新登录；绑定和环境保留，登录后会核对是否仍为原账号。';
+          const message = s.platform === 'tencent'
+            ? '视频号已退回登录页，原绑定保留。请在该账号的专属窗口重新扫码，核对账号后再继续。切换账号后请先检查登录状态。'
+            : '平台已退回登录页，请在原专属浏览器重新登录；绑定和环境保留，登录后会核对是否仍为原账号。';
           this.checks.set(s.accountId, { accountId: s.accountId, state: 'login_required', message });
           return this.set(s, 'login_required', message);
         }

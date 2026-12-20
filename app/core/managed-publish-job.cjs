@@ -63,7 +63,7 @@ function buildManagedJob(input, state, inspectFile = fs.statSync) {
     if (!file) throw new Error(`首轮真实试发需要${kind === 'video' ? '视频' : kind === 'landscape' ? '横版封面' : '竖版封面'}，请先选择。`);
     const stat = inspectFile(file.path);
     if (!stat.isFile() || stat.size !== file.size || stat.mtimeMs !== file.mtimeMs) throw new Error('素材已改变，请重新选择并核对。');
-    if (file.size > (kind === 'video' ? 512 : 20) * 1024 * 1024) throw new Error('当前上传支持视频不超过512MB、单张封面不超过20MB。');
+    if (file.size > (kind === 'video' ? 2048 : 20) * 1024 * 1024) throw new Error('当前上传支持视频不超过2GB、单张封面不超过20MB。');
   }
   const expectedBinding = { revision: binding.revision, environmentId: environment.id, platformAccountId: binding.platformAccountId };
   const videoKey = createHash('sha256').update(JSON.stringify([files.video.path, files.video.size, files.video.mtimeMs])).digest('hex');

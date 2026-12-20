@@ -20,7 +20,9 @@ function readUploadSnapshot(body,{mode,before={sources:[],completeMarkers:0}}){
   const bytes=(value,unit)=>Number(value)*({KB:1024,MB:1024**2,GB:1024**3}[unit.toUpperCase()] || 1);
   const loaded=amount?bytes(amount[1],amount[2]):null,total=amount?bytes(amount[3],amount[4]):null;
   const bar=[...body.querySelectorAll('progress,[role="progressbar"]')].find(shown);
-  const rawPercent=bar?(bar.tagName==='PROGRESS'?100*bar.value/(bar.max || 1):bar.getAttribute('aria-valuenow')):null;
+  const line=mode==='tencent' && statusLines.find(s=>/^(?:正在上传|上传中|已上传|上传进度|正在转码|转码中)\s*[:：]?\s*\d{1,3}(?:\.\d+)?\s*[%％]$/.test(s));
+  const textPercent=line?Number(line.match(/\d+(?:\.\d+)?/)[0]):null;
+  const rawPercent=bar?(bar.tagName==='PROGRESS'?100*bar.value/(bar.max || 1):bar.getAttribute('aria-valuenow')):textPercent<=100?textPercent:null;
   const percent=rawPercent!==null && Number.isFinite(Number(rawPercent))?Number(rawPercent):null;
   const uploading=(total>0 && loaded<total) || (percent!==null && percent>=0 && percent<100) || statusLines.some(s=>/正在上传|上传中|取消上传|正在转码|转码中/.test(s));
   const failed=text.match(/上传失败|上传出错|文件解析失败|转码失败/)?.[0] || '';

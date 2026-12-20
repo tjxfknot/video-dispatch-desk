@@ -498,6 +498,9 @@
       || (resultState === 'submitted' && (!status || status === 'unknown'));
 
     if (looksSubmitted) {
+      if (platformState === 'scheduled') {
+        return { statusKey: 'scheduled', statusLabel: '平台已预约', tone: 'pending' };
+      }
       if (platformState === 'under_review') {
         return { statusKey: 'under_review', statusLabel: '审核中', tone: 'pending' };
       }
@@ -540,6 +543,9 @@
     const published = rows.filter(row => row.statusKey === 'published');
     if (published.length === rows.length) {
       return { statusKey: 'published', statusLabel: '全部平台已发布', tone: 'success' };
+    }
+    if (published.length && rows.every(row => ['published','scheduled'].includes(row.statusKey))) {
+      return { statusKey: 'partly_scheduled', statusLabel: '部分已发布，其余已预约', tone: 'pending' };
     }
     if (published.length > 0) {
       return {

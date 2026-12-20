@@ -350,3 +350,16 @@ test('同时请求正常打开与核验可共享已完成的本次结果，不�
  const d=getDriver(a),reads=d.reads;const opening=manager.open({accountId:a.id}),inspection=manager.inspect(a.id);
  const result=await Promise.all([opening,inspection]);assert.equal(result[0].state,'verified');assert.equal(result[1].state,'verified');assert.equal(d.reads,reads+1);assert.equal(manager.sessions.get(a.id).timer,null);
 });
+
+test('视频号掉线需扫码，主页未能加载时提示检查网络并保留绑定',async t=>{
+ const {manager,accounts:[a],getDriver}=setup(t,{platforms:['tencent','douyin']});
+ await open(manager,a);await manager.confirm(a.id);
+ const session=manager.sessions.get(a.id);
+ getDriver(a).data={identity:null,state:'awaiting_login'};
+ const check=await manager.inspect(a.id);
+ assert.equal(check.state,'login_required');assert.match(check.message,/视频号.*扫码/);
+ session.startedAt=0;session.state='checking';
+ const timed=await manager.poll(session,{passive:true});
+ assert.match(timed.message,/主页加载超时.*网络/);
+ assert.equal(getDriver(a).isOpen(),true);
+});

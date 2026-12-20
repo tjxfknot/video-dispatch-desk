@@ -1,7 +1,7 @@
 {
   "name": "video-dispatch-desk",
   "productName": "视频发布台",
-  "version": "0.6.12",
+  "version": "0.6.13",
   "description": "多平台短视频本地发布操作台（支持抖音、视频号、小红书；多账号专属浏览器隔离、定时发布与官方回执核查）",
   "main": "app/main.cjs",
   "author": "tjxf",

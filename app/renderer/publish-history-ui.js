@@ -25,7 +25,7 @@ window.PublishHistoryUI=Object.freeze({create({getData,publisher,onRun,toast,onA
       const n=el('div','publish-platform-row'),account=el('div','publish-account'),times=el('div','publish-times');
       account.append(el('b','',row.accountLabel || '账号未记录'));if(row.platformAccountId)account.append(el('small','',row.platformAccountId));
       if(row.submittedAt)times.append(el('span','',`提交 ${time(row.submittedAt)}`));
-      if(row.publishedAt)times.append(el('span','',`${row.platformStatus==='published'?'发布':'平台记录'} ${time(row.publishedAt)}`));
+      if(row.publishedAt)times.append(el('span','',`${row.platformStatus==='published'?'发布':row.platformStatus==='scheduled'?'预约（北京时间）':'平台记录'} ${time(row.publishedAt)}`));
       if(!times.childElementCount)times.append(el('span','',run.mode==='publish_check'?'未启动上传或提交':record.isRehearsal?'未上传、未发布':row.statusKey==='prep_failed' || row.statusKey==='canceled' || row.statusKey==='not_confirmed'?'尚未提交':'尚无平台时间'));
       n.append(el('b','publish-platform-name',row.platformLabel),account,statusPill(row),times);table.append(n);
     }
@@ -91,7 +91,7 @@ window.PublishHistoryUI=Object.freeze({create({getData,publisher,onRun,toast,onA
     const input=el('input');input.type='search';input.placeholder='搜索标题、老师或账号';input.setAttribute('aria-label','搜索发布记录');input.addEventListener('input',()=>{search=input.value.trim();render();});controls.append(input);
     function select(label,choices,change){const s=el('select');s.setAttribute('aria-label',label);for(const [value,text] of choices){const o=el('option','',text);o.value=value;s.append(o);}s.addEventListener('change',()=>{change(s.value);render();});controls.append(s);return s;}
     select('按平台筛选',[['','全部平台'],...['douyin','tencent','xiaohongshu'].map(p=>[p,({douyin:'抖音',tencent:'视频号',xiaohongshu:'小红书'})[p]])],v=>platform=v);
-    select('按结果筛选',[['','全部结果'],['published','发布成功'],['under_review','审核中'],['awaiting_verification','结果待核查'],['submitted_unknown','已提交待确认'],['precheck_failed','发布前检查未通过'],['prep_failed','准备失败'],['rejected','审核未通过']],v=>status=v);
+    select('按结果筛选',[['','全部结果'],['published','发布成功'],['scheduled','平台已预约'],['under_review','审核中'],['awaiting_verification','结果待核查'],['submitted_unknown','已提交待确认'],['precheck_failed','发布前检查未通过'],['prep_failed','准备失败'],['rejected','审核未通过']],v=>status=v);
     const teacherSelect=select('按老师筛选',[['','全部老师']],v=>teacher=v);
     filters.append(tabs,controls);
     return {render(){const values=[...new Set(records().map(x=>x.record.teacherLabel))];const old=teacherSelect.value;teacherSelect.replaceChildren();for(const name of ['',...values]){const o=el('option','',name || '全部老师');o.value=name;teacherSelect.append(o);}teacherSelect.value=old;render();}};

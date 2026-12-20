@@ -558,3 +558,13 @@ test('同构：浏览器挂载 window.PublishRecordModel，Node 只导出 record
   assert.deepEqual(Object.keys(require('../app/renderer/publish-record-model.js')), ['recordForRun']);
   assert.equal(window.PublishRecordModel.recordForRun({ id: 'browser' }).id, 'browser');
 });
+
+test('仅凭平台预约回执标记已预约，不能把定时草稿算作已发布',()=>{
+  const run=managedRun();
+  const result={...run.result, platformStatus:'scheduled', publishedAt:'2026年11月08日 10:00'};
+  const record=recordForRun({...run,result});
+  assert.equal(record.statusKey,'scheduled');
+  assert.equal(record.rows[0].statusLabel,'平台已预约');
+  assert.equal(record.tone,'pending');
+  assert.equal(recordForRun({...run,result:{...result,platformStatus:'unknown'}}).statusKey,'submitted_unknown');
+});

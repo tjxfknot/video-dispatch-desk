@@ -335,4 +335,60 @@ test('两平台原生执行器在隔离页面完成真实控件流程，外部�
    assert.equal(await page.evaluate(()=>window.__primaryClicks),0);
   }finally{await f.context.close();}
  });
+ await t.test('视频号封面弹窗异步加载帧条且确认按钮始终可用时，必须等预览切换为所选图片后才点确认',async()=>{
+  const f=await fixture('tencent',{cover:true,tags:[]});
+  try{
+   f.context.on('page',async page=>{
+    await page.waitForSelector('#cover-modal',{state:'attached'}).catch(()=>{});
+    await page.evaluate(()=>{
+     const modal=document.getElementById('cover-modal');if(!modal||modal.querySelector('.single-cover-uploader-wrap'))return;
+     const cDefault=document.createElement('canvas');cDefault.width=cDefault.height=16;
+     const ctxD=cDefault.getContext('2d');ctxD.fillStyle='#00aa00';ctxD.fillRect(0,0,16,16);
+     const defaultUrl=cDefault.toDataURL();
+     const slider=document.createElement('div');slider.className='key-frames-bg-slider';
+     const pv=document.createElement('img');pv.className='preview-image';pv.src=defaultUrl;
+     const uploader=document.createElement('div');uploader.className='single-cover-uploader-wrap';
+     const finish=document.createElement('div');finish.className='finish-wrap';
+     uploader.append(finish);modal.append(slider,pv,uploader);
+     window.__confirmedBeforePreview=false;
+     document.getElementById('cover-confirm').addEventListener('click',()=>{
+       if(pv.src!==window.__cover)window.__confirmedBeforePreview=true;
+     });
+     const origInput=modal.querySelector('input[type="file"]');
+     uploader.prepend(origInput);
+     origInput.onchange=()=>{
+      const r=new FileReader();
+      r.onload=()=>{
+       window.__cover=r.result;
+       setTimeout(()=>{const k=document.createElement('img');k.src=defaultUrl;slider.append(k);},120);
+       setTimeout(()=>{
+        const upImg=document.createElement('img');upImg.src=window.__cover;finish.append(upImg);
+        pv.src=window.__cover;
+       },450);
+      };
+      r.readAsDataURL(origInput.files[0]);
+     };
+    }).catch(()=>{});
+   });
+   const ready=await f.publisher.prepare(f.job);
+   assert.equal(await f.context.pages()[0].evaluate(()=>window.__confirmedBeforePreview),false);
+   assert.ok(Object.values(ready.checks).every(Boolean));
+  }finally{await f.context.close();}
+ });
+ await t.test('视频号封面确认始终禁用时不能点击或提交',async()=>{
+  const f=await fixture('tencent',{cover:true,tags:[]});
+  try{
+   await f.context.addInitScript(()=>{
+    document.addEventListener('DOMContentLoaded',()=>{
+     const button=document.getElementById('cover-confirm');
+     if(!button)return;
+     button.classList.add('weui-desktop-btn_disabled');
+     window.__confirmClicks=0;
+     button.addEventListener('click',()=>window.__confirmClicks++);
+    });
+   });
+   await assert.rejects(()=>f.publisher.prepare(f.job),/封面确认按钮未启用/);
+   assert.deepEqual(await f.context.pages()[0].evaluate(()=>[window.__confirmClicks,window.__publishes]),[0,0]);
+  }finally{await f.context.close();}
+ });
 });

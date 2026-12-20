@@ -6,7 +6,7 @@ const {waitForVideoUpload,uploadSurface,UPLOAD_MAX_MS}=require('./upload-wait.cj
 const {readCoverReadiness,waitForCoverReady,COVER_READY_MAX_MS}=require('./cover-readiness.cjs');
 const {scheduleIssue,parseAt}=require('./publish-schedule.cjs');
 const {observeDouyinWorkList,matchDouyinWorkListItem,parsePlatformQuickCheck}=require('./douyin-work-list.cjs');
-const {sampleCoverPixels}=require('./cover-pixels.cjs');
+const {sampleCoverPixels,sampleCoverOpaqueMask}=require('./cover-pixels.cjs');
 const QUICK_CHECK_MAX_MS = 120_000;
 const UPLOAD = 'https://creator.douyin.com/creator-micro/content/upload';
 // 任务里的 YYYY-MM-DDTHH:mm（北京时间）在平台时间框里写成 YYYY-MM-DD HH:mm。
@@ -43,6 +43,22 @@ async function clearEditorCopy(editor, read = readEditorCopy) {
   }
 }
 const CHECKS = ['video','covers','text','declaration','collection','schedule','visibility','savePermission'];
+const COVER_MISSING_ISSUE_RE=/(?:横|竖)封面缺失/;
+function isCoverMissingOnlyAdvisory(advisory){
+  return Boolean(advisory && advisory.state==='advisory' && Array.isArray(advisory.issues) && advisory.issues.length>0 && advisory.issues.every(issue=>COVER_MISSING_ISSUE_RE.test(String(issue || ''))));
+}
+function reconcileQuickCheckAfterCovers(advisory,{checks,job,rechecked=false}={}){
+  if(!advisory || typeof advisory!=='object')return advisory;
+  if(!checks?.covers || job?.coverMode==='video_default')return advisory;
+  if(!isCoverMissingOnlyAdvisory(advisory))return advisory;
+  const suffix=rechecked?'（已重新检测，仍滞后提示）':'';
+  return {
+    ...advisory,
+    requiresConfirmation:false,
+    overriddenByVerifiedCovers:true,
+    summary:`双封面已通过CDN预览与像素核对，忽略平台快速检测滞后提示${suffix}：${advisory.summary || ''}`,
+  };
+}
 
 function listRecordEvidence(text, job = {}) {
   const publishedAt = text.match(/\d{4}年\d{2}月\d{2}日\s+\d{2}:\d{2}/)?.[0] || '';
@@ -133,27 +149,34 @@ function normalizeCoverSource(source) {
   } catch { return source; }
 }
 
-function measureCoverPixels(expected, actual) {
+function measureCoverPixels(expected, actual, mask = null) {
   if(!Array.isArray(expected) || !Array.isArray(actual) || expected.length!==768 || actual.length!==768){
     return {matched:false,meanAbsolutePixelError:null,closeRatio:null,maxDelta:null};
   }
-  let total=0,close=0,maxDelta=0;
-  for(let i=0;i<expected.length;i++){
-    const d=Math.abs(expected[i]-actual[i]);
-    total+=d;if(d<=30)close++;if(d>maxDelta)maxDelta=d;
+  const useMask=Array.isArray(mask) && mask.length===256 && mask.filter(Boolean).length>=16;
+  let total=0,close=0,maxDelta=0,samples=0;
+  for(let cell=0;cell<256;cell++){
+    if(useMask && !mask[cell])continue;
+    for(let ch=0;ch<3;ch++){
+      const i=cell*3+ch;
+      const d=Math.abs(expected[i]-actual[i]);
+      total+=d;if(d<=30)close++;if(d>maxDelta)maxDelta=d;
+      samples++;
+    }
   }
-  const meanAbsolutePixelError=total/expected.length;
-  const closeRatio=close/expected.length;
+  const meanAbsolutePixelError=total/samples;
+  const closeRatio=close/samples;
   return {
     matched:meanAbsolutePixelError<=8 && closeRatio>=0.95,
     meanAbsolutePixelError:Number(meanAbsolutePixelError.toFixed(3)),
     closeRatio:Number(closeRatio.toFixed(4)),
     maxDelta,
+    ...(useMask?{opaqueCells:samples/3}:{}),
   };
 }
 
-function coverPixelsMatch(expected, actual) {
-  return measureCoverPixels(expected, actual).matched;
+function coverPixelsMatch(expected, actual, mask = null) {
+  return measureCoverPixels(expected, actual, mask).matched;
 }
 
 // Uses only the creator site's rendered controls. The first live account is a
@@ -272,6 +295,12 @@ function createDouyinPublisher({ context, verifyIdentity, diagnosticsRoot, onVer
     // 2026-11-21 并发验收证实：带细笔画文字的封面直接 drawImage 缩至 16x16 会混叠误判，
     // 统一采用与原生驱动相同的区域均值采样 sampleCoverPixels，不放松像素比对阈值。
     return page.evaluate(sampleCoverPixels,{source:`data:${mime};base64,${fs.readFileSync(file.path).toString('base64')}`,aspect});
+  }
+  async function expectedCoverMask(file, aspect) {
+    const ext=path.extname(file.path).toLowerCase();
+    if(ext!=='.png' && ext!=='.webp')return null;
+    const mime=ext==='.png'?'image/png':'image/webp';
+    return page.evaluate(sampleCoverOpaqueMask,{source:`data:${mime};base64,${fs.readFileSync(file.path).toString('base64')}`,aspect});
   }
   async function displayedCoverPixels(label, aspect=null) {
     const marker=await one(page.getByText(label,{exact:true}),label);
@@ -518,28 +547,53 @@ function createDouyinPublisher({ context, verifyIdentity, diagnosticsRoot, onVer
     };
   }
 
-  async function waitForManageReady(title, timeoutMs = 60_000) {
+  async function waitForManageReady(title, timeoutMs = 60_000, job = null) {
     await page.waitForFunction(() => !!document.body && (document.body.innerText || '').trim().length > 0, null, { timeout: Math.min(20_000, timeoutMs) }).catch(() => {});
     const deadline = Date.now() + timeoutMs;
+    let nonEmptySnapAt = 0;
     while (Date.now() < deadline) {
+      const snap = workListObserver ? workListObserver.snapshot() : null;
+      if (job && snap && snap.items.length > 0) {
+        const matched = matchDouyinWorkListItem(snap.items, job);
+        if (matched.status === 'matched' || matched.status === 'conflict') return true;
+      }
       const hasTitle = await page.evaluate(expected => (document.body?.innerText || '').includes(expected), title).catch(() => false);
       if (hasTitle) return true;
-      const snap = workListObserver ? workListObserver.snapshot() : null;
-      if (snap && snap.items.length > 0) return true;
-      await page.waitForTimeout(300);
+      if (snap && snap.items.length > 0) {
+        if (!job) return true;
+        if (!nonEmptySnapAt) nonEmptySnapAt = Date.now();
+        // 列表接口已返回旧作品但尚未出现新发布条目时，不再干等 60s，留给外层短暂等待后重载。
+        if (Date.now() - nonEmptySnapAt >= 3_500) return false;
+      }
+      await page.waitForTimeout(350);
     }
     return false;
   }
 
-  async function readResult(job) {
+  async function readResult(job, { reloadAttempts = 2 } = {}) {
     activeTitle=job.copy.title;
-    await waitForManageReady(job.copy.title, 60_000);
-    const search=visible(page.getByPlaceholder('搜索作品',{exact:true}));
-    if(await search.count()===1 && await search.inputValue()){
-      // Newly published records may not be indexed by keyword yet. Inspect
-      // the actual newest records instead of treating search lag as absence.
-      await search.fill('');await search.press('Enter');
-      await page.waitForFunction(()=>document.querySelectorAll('.video-card-sfaSzz,[class*="video-card"]').length>0,null,{timeout:15_000}).catch(()=>{});
+    for (let attempt = 0; attempt <= reloadAttempts; attempt++) {
+      await waitForManageReady(job.copy.title, attempt === 0 ? 20_000 : 12_000, job);
+      const search=visible(page.getByPlaceholder('搜索作品',{exact:true}));
+      if(await search.count()===1 && await search.inputValue()){
+        // Newly published records may not be indexed by keyword yet. Inspect
+        // the actual newest records instead of treating search lag as absence.
+        await search.fill('');await search.press('Enter');
+        await page.waitForFunction(()=>document.querySelectorAll('.video-card-sfaSzz,[class*="video-card"]').length>0,null,{timeout:15_000}).catch(()=>{});
+      }
+      const apiReceipt = await readApiReceipt(job);
+      if (apiReceipt && apiReceipt.status === 'awaiting_verification') return apiReceipt;
+      if (apiReceipt && apiReceipt.status === 'submitted' && apiReceipt.visibility !== 'unverified') {
+        await diagnose(new Error('已通过平台作品列表接口只读核对唯一编号与权限，未修改作品。'));
+        return apiReceipt;
+      }
+      const found = await findManageCard(job.copy.title);
+      if (found.count > 0 || apiReceipt || attempt >= reloadAttempts) {
+        break;
+      }
+      // 2026-11-27 实测：定时作品发布成功后 work_list 索引有 2~5s 延迟，重载内容管理页再查一次。
+      await page.waitForTimeout(3_000);
+      await withFocus('inspect_reload', () => page.goto('https://creator.douyin.com/creator-micro/content/manage', { waitUntil: 'domcontentloaded', timeout: 30_000 }));
     }
     const apiReceipt = await readApiReceipt(job);
     if (apiReceipt && apiReceipt.status === 'awaiting_verification') return apiReceipt;
@@ -726,7 +780,10 @@ function createDouyinPublisher({ context, verifyIdentity, diagnosticsRoot, onVer
             await clearDescription(description);
             step(`简介框里有平台预填内容（${clipCopy([prefilled.description,...prefilled.tags.map(t=>'#'+t)].filter(Boolean).join(' '))}），已清空后按本条任务填写。`,32);
           }
-          if(expectedCopy.description)await description.fill(expectedCopy.description);
+          if(expectedCopy.description){
+            await description.click();
+            await page.keyboard.insertText(expectedCopy.description);
+          }
           const typed={title:await title.inputValue(),...await readCopy()};
           const copyIssue=copyFillIssue(expectedCopy,typed);
           checks.text=!copyIssue;
@@ -755,7 +812,7 @@ function createDouyinPublisher({ context, verifyIdentity, diagnosticsRoot, onVer
           step(`声明、合集、可见范围、保存权限及发布时间（${scheduleText(job)}）已在页面回读。`,55);
         });
         const before={portrait:await coverPreview('竖封面3:4'),landscape:await coverPreview('横封面4:3')};
-        let expectedPixels=null;
+        let expectedPixels=null,expectedMasks=null;
         if(job.coverMode==='video_default'){
           await withFocus('cover_default', async () => {
             await openCover('竖封面3:4','竖封面预览（3:4）');
@@ -774,6 +831,7 @@ function createDouyinPublisher({ context, verifyIdentity, diagnosticsRoot, onVer
             await finishCover('竖封面预览（3:4）');
           });
           expectedPixels={portrait:await expectedCoverPixels(job.files.portrait,3/4),landscape:await expectedCoverPixels(job.files.landscape,4/3)};
+          expectedMasks={portrait:await expectedCoverMask(job.files.portrait,3/4),landscape:await expectedCoverMask(job.files.landscape,4/3)};
           await diagnose(new Error('竖封面已单独保存；从主表单打开横封面编辑器。'),'竖封面保存后');
           await withFocus('cover_landscape', async () => {
             await openCover('横封面4:3','横封面预览（4:3）');
@@ -789,7 +847,7 @@ function createDouyinPublisher({ context, verifyIdentity, diagnosticsRoot, onVer
           after={portrait:await coverPreview('竖封面3:4'),landscape:await coverPreview('横封面4:3')};
           const pixels={portrait:await displayedCoverPixels('竖封面3:4',3/4),landscape:await displayedCoverPixels('横封面4:3',4/3)};
           const metrics=expectedPixels
-            ? {portrait:measureCoverPixels(expectedPixels.portrait,pixels.portrait),landscape:measureCoverPixels(expectedPixels.landscape,pixels.landscape)}
+            ? {portrait:measureCoverPixels(expectedPixels.portrait,pixels.portrait,expectedMasks?.portrait),landscape:measureCoverPixels(expectedPixels.landscape,pixels.landscape,expectedMasks?.landscape)}
             : {portrait:{matched:!!after.portrait},landscape:{matched:!!after.landscape}};
           const matches=metrics.portrait.matched && metrics.landscape.matched;
           const current=JSON.stringify(after);stableCovers=matches && current===lastCovers?stableCovers+1:0;lastCovers=current;
@@ -813,22 +871,59 @@ function createDouyinPublisher({ context, verifyIdentity, diagnosticsRoot, onVer
         // quick-check do not falsely trigger "等待确认期间平台表单已改变（封面）".
         let advisory = { present: false, state: 'not_present', percent: null, issues: [], summary: '', requiresConfirmation: false };
         const readQuickCheck = async () => parsePlatformQuickCheck(await page.evaluate(() => document.body?.innerText || '').catch(() => ''), job);
-        advisory = await readQuickCheck();
-        if (advisory.state === 'checking' && quickCheckWaitMs > 0) {
-          const checkDeadline = Date.now() + quickCheckWaitMs;
-          let lastPct = null;
-          while (advisory.state === 'checking' && Date.now() < checkDeadline) {
-            if (signal?.aborted || stopped) throw new Error('本次真实试发已停止；未提交。');
-            if (advisory.percent !== lastPct) {
-              lastPct = advisory.percent;
-              step(`正在等待平台快速检测完成（${advisory.percent !== null ? advisory.percent + '%' : '检测中'}），尚未提交。`, 95);
+        const waitQuickCheckSettle = async (initial, maxWaitMs = quickCheckWaitMs) => {
+          let current = initial;
+          if (current.state === 'checking' && maxWaitMs > 0) {
+            const checkDeadline = Date.now() + maxWaitMs;
+            let lastPct = null;
+            while (current.state === 'checking' && Date.now() < checkDeadline) {
+              if (signal?.aborted || stopped) throw new Error('本次真实试发已停止；未提交。');
+              if (current.percent !== lastPct) {
+                lastPct = current.percent;
+                step(`正在等待平台快速检测完成（${current.percent !== null ? current.percent + '%' : '检测中'}），尚未提交。`, 95);
+              }
+              await page.waitForTimeout(Math.min(1500, Math.max(100, checkDeadline - Date.now())));
+              current = await readQuickCheck();
             }
-            await page.waitForTimeout(Math.min(1500, Math.max(100, checkDeadline - Date.now())));
-            advisory = await readQuickCheck();
+            if (current.state === 'checking') {
+              current = { ...current, summary: `${current.summary}（已超过等待上限，交由人工确认）`, requiresConfirmation: true };
+            }
           }
-          if (advisory.state === 'checking') {
-            advisory = { ...advisory, summary: `${advisory.summary}（已超过等待上限，交由人工确认）`, requiresConfirmation: true };
+          return current;
+        };
+        advisory = await waitQuickCheckSettle(await readQuickCheck());
+        // 快速检测在视频上传后、双封面上传前已启动，封面保存后右侧仍保留滞后的“横封面缺失”。
+        // 若 checks.covers 已通过 CDN 与像素核对且仅余封面缺失提示，先点一次“重新检测”等待刷新；
+        // 若平台仍滞后显示封面缺失，则保留诊断记录并由已验证的 checks.covers 放行，避免误卡 awaiting_confirmation。
+        if (checks.covers && job.coverMode !== 'video_default' && isCoverMissingOnlyAdvisory(advisory)) {
+          const priorAdvisory = advisory;
+          const recheckBtn = visible(page.getByText('重新检测', { exact: true }));
+          let rechecked = false;
+          if (await recheckBtn.count() === 1) {
+            rechecked = true;
+            step('双封面已通过核对，平台快速检测仍提示封面缺失，正在点击“重新检测”刷新状态。', 95);
+            await recheckBtn.click({ timeout: 5000 }).catch(() => {});
+            await page.waitForTimeout(1500);
+            const refreshed = await waitQuickCheckSettle(await readQuickCheck(), Math.min(quickCheckWaitMs, 30_000));
+            advisory = refreshed.state === 'checking' ? priorAdvisory : refreshed;
           }
+          advisory = reconcileQuickCheckAfterCovers(advisory, { checks, job, rechecked });
+        }
+        const postCoverCopy=await readCopy();
+        if (postCoverCopy.description!==String(job.copy.description ?? '') || JSON.stringify(postCoverCopy.tags)!==JSON.stringify(job.copy.tags || [])) {
+          step('检测到封面保存期间平台重置了作品描述，正在恢复本条简介与原生话题。',96);
+          await withFocus('refill_copy', async () => {
+            const title=await one(page.locator('input[placeholder*="填写作品标题"]'),'作品标题');
+            if ((await title.inputValue())!==job.copy.title) await title.fill(job.copy.title);
+            const description=await descriptionControl();
+            await clearDescription(description);
+            if (job.copy.description) {
+              await description.click();
+              await page.keyboard.insertText(String(job.copy.description));
+            }
+            await fillTopics(job.copy.tags || []);
+            await page.waitForTimeout(1000);
+          });
         }
         preparedPage=await readPreparedPage(job);
         if (preparedPage.title!==job.copy.title || preparedPage.description!==job.copy.description || JSON.stringify(preparedPage.tags)!==JSON.stringify(job.copy.tags || []) || !preparedPage.declaration || !preparedPage.collection || preparedPage.schedule!==scheduleText(job)) throw new Error('封面保存后页面内容与任务不一致，未提交。');
@@ -868,4 +963,4 @@ function createDouyinPublisher({ context, verifyIdentity, diagnosticsRoot, onVer
     async stop() { stopped=true; if (workListObserver) { workListObserver.detach(); workListObserver = null; } /* Keep the actual platform draft and its tab. */ }
   };
 }
-module.exports={createDouyinPublisher,copyFillIssue,readEditorCopy,clearEditorCopy,assertPreparedPage,normalizeCoverSource,measureCoverPixels,coverPixelsMatch,listRecordEvidence,receiptVisibility,createScheduleControl,scheduleText};
+module.exports={createDouyinPublisher,copyFillIssue,readEditorCopy,clearEditorCopy,assertPreparedPage,normalizeCoverSource,measureCoverPixels,coverPixelsMatch,listRecordEvidence,receiptVisibility,createScheduleControl,scheduleText,isCoverMissingOnlyAdvisory,reconcileQuickCheckAfterCovers};

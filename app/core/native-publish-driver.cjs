@@ -4,12 +4,13 @@
 // No cookie import, stealth patch, private endpoint, LLM or automatic
 // re-submission is used.
 const fs=require('node:fs'),path=require('node:path');
+const {isLoginPage}=require('./browser-platforms.cjs');
 const {workReference}=require('./managed-receipt.cjs');
 const {scheduleIssue,parseAt}=require('./publish-schedule.cjs');
 const {observeTencentPostList,matchTencentPostListItem}=require('./tencent-post-list.cjs');
 const {observeXiaohongshuNoteList,matchXiaohongshuNoteItem}=require('./xiaohongshu-note-list.cjs');
 const {normalizeCoverSource,coverPixelsMatch}=require('./douyin-publish-driver.cjs');
-const {sampleCoverPixels}=require('./cover-pixels.cjs');
+const {sampleCoverPixels,sampleCoverOpaqueMask}=require('./cover-pixels.cjs');
 const {waitForVideoUpload,uploadSurface,UPLOAD_MAX_MS}=require('./upload-wait.cjs');
 const {readCoverReadiness,waitForCoverReady,COVER_READY_MAX_MS}=require('./cover-readiness.cjs');
 const CONFIG=Object.freeze({
@@ -651,19 +652,115 @@ function createNativePublisher({context,platform,entryPage,getPageDiagnostics=()
       if(await tab.count()===1){assertRunning();await tab.click();}
     }
     if(platform==='xiaohongshu')onStep('封面编辑器正在加载，加载完成后继续上传所选图片。',65);
+    const modalPreviewSignature=()=>modal.evaluate(root=>{
+      const imgs=[...root.querySelectorAll('img')].filter(el=>el.getClientRects().length).map(el=>`${el.currentSrc||el.src}|${el.naturalWidth}x${el.naturalHeight}`);
+      const canvases=[...root.querySelectorAll('canvas')].filter(el=>el.getClientRects().length && el.width>=60 && el.height>=60).map(c=>{
+        try{
+          const ctx=c.getContext('2d');if(!ctx)return `${c.width}x${c.height}`;
+          let h=2166136261;
+          for(let y=0;y<8;y++)for(let x=0;x<8;x++){
+            const p=ctx.getImageData(Math.floor((x+.5)*c.width/8),Math.floor((y+.5)*c.height/8),1,1).data;
+            for(const v of p)h=Math.imul(h^v,16777619)>>>0;
+          }
+          return `${c.width}x${c.height}:${h}`;
+        }catch{return `${c.width}x${c.height}`;}
+      });
+      return JSON.stringify({imgs,canvases});
+    }).catch(()=>null);
+    const mime=path.extname(file.path).toLowerCase()==='.png'?'image/png':'image/jpeg';
+    const dataUrl=`data:${mime};base64,${fs.readFileSync(file.path).toString('base64')}`;
+    const tencentAspect=kind==='portrait'?3/4:4/3;
+    const precomputedExpected=platform==='tencent'?await page.evaluate(sampleCoverPixels,{source:dataUrl,aspect:tencentAspect}):null;
+    const precomputedMask=platform==='tencent'&&mime==='image/png'?await page.evaluate(sampleCoverOpaqueMask,{source:dataUrl,aspect:tencentAspect}):null;
+    const hasTencentUploader=platform==='tencent' && await modal.locator('.single-cover-uploader-wrap').count()>0;
+    const beforeModalSig=platform==='tencent' && !hasTencentUploader?await modalPreviewSignature():null;
+    if(hasTencentUploader){
+      const readTencentInitSig=()=>modal.evaluate(root=>JSON.stringify({
+        kf:[...root.querySelectorAll('.key-frames-bg-slider img')].map(i=>i.complete&&i.naturalWidth>0?`${i.naturalWidth}x${i.naturalHeight}`:'pending'),
+        pv:[...root.querySelectorAll('img.preview-image')].map(i=>(i.currentSrc||i.src||'').slice(0,120))
+      })).catch(()=>null);
+      const initStart=Date.now(),initDeadline=initStart+4000;
+      let lastInit='',stableInit=0;
+      while(Date.now()<initDeadline){
+        assertRunning();
+        const curInit=await readTencentInitSig();
+        if(curInit){
+          stableInit=curInit===lastInit?stableInit+1:1;lastInit=curInit;
+          if(stableInit>=2 && Date.now()-initStart>=600)break;
+        }
+        await page.waitForTimeout(250);
+      }
+    }
     const input=await fileInput('image',modal);await waitCoverEnabled(input,{onStep:(s)=>onStep(s.message,s.progress)});assertRunning();await input.setInputFiles(file.path);
+    if(hasTencentUploader){
+      const uploadStart=Date.now(),uploadDeadline=uploadStart+15_000;
+      let reselected=false,modalMatched=false;
+      while(Date.now()<uploadDeadline){
+        assertRunning();
+        const state=await modal.evaluate(root=>{
+          const up=root.querySelector('.single-cover-uploader-wrap .finish-wrap img, .single-cover-uploader-wrap img');
+          const upReady=Boolean(up && up.complete && up.naturalWidth>0);
+          const pvs=[...root.querySelectorAll('img.preview-image')].filter(el=>el.getClientRects().length && el.complete && el.naturalWidth>0).map(el=>el.currentSrc||el.src||'').filter(Boolean);
+          return {upReady,pvs};
+        }).catch(()=>({upReady:false,pvs:[]}));
+        if(state.upReady && state.pvs.length){
+          for(const pvSrc of state.pvs){
+            const pvPixels=await page.evaluate(sampleCoverPixels,{source:pvSrc,aspect:tencentAspect}).catch(()=>null);
+            if(pvPixels && coverPixelsMatch(precomputedExpected,pvPixels,precomputedMask)){
+              modalMatched=true;break;
+            }
+          }
+          if(modalMatched)break;
+          if(!reselected && Date.now()-uploadStart>=4000){
+            reselected=true;
+            const thumb=visible(modal.locator('.single-cover-uploader-wrap .finish-wrap img, .single-cover-uploader-wrap')).first();
+            await thumb.click().catch(()=>{});
+          }
+        }
+        await page.waitForTimeout(250);
+      }
+      if(!modalMatched)throw new Error('视频号封面弹窗未加载所选图片，未点击确认、未提交。');
+      await page.waitForTimeout(250);
+    }else if(platform==='tencent' && beforeModalSig){
+      const parsedBefore=JSON.parse(beforeModalSig);
+      if(parsedBefore.imgs.length || parsedBefore.canvases.length){
+        const deadline=Date.now()+12_000;let last='',stable=0;
+        while(Date.now()<deadline){
+          assertRunning();
+          const cur=await modalPreviewSignature();
+          if(cur && cur!==beforeModalSig){
+            stable=cur===last?stable+1:1;last=cur;
+            if(stable>=2)break;
+          }
+          await page.waitForTimeout(250);
+        }
+      } else {
+        await page.waitForTimeout(800);
+      }
+    }
     const confirmName=new RegExp('^\\s*(?:'+[config.coverConfirm,...(config.coverConfirmAlternatives || [])].join('|')+')\\s*$');
     const button=visible(modal.getByRole('button',{name:confirmName}));
     const submitBtn=visible(modal.locator('.button.submit').filter({hasText:confirmName}));
     const confirm=await button.count()?button:(await submitBtn.count()?submitBtn:modal.getByText(confirmName));
-    const confirmation=await one(confirm,'封面确认按钮');assertRunning();await confirmation.click();
+    const confirmation=await one(confirm,'封面确认按钮');
+    if(platform==='tencent'){
+      const btnDeadline=Date.now()+Math.min(10_000,waitMs);
+      while(true){
+        assertRunning();
+        const ready=await confirmation.evaluate(el=>!el.disabled && !el.classList.contains('weui-desktop-btn_disabled') && el.getAttribute('aria-disabled')!=='true').catch(()=>false);
+        if(ready)break;
+        if(Date.now()>=btnDeadline)throw new Error('视频号封面确认按钮未启用，未点击确认、未提交。');
+        await page.waitForTimeout(200);
+      }
+    }
+    assertRunning();await confirmation.click();
     await modal.waitFor({state:'hidden',timeout:waitMs});
     const aspect=kind==='portrait'?3/4:4/3;
-    const mime=path.extname(file.path).toLowerCase()==='.png'?'image/png':'image/jpeg';
-    const expected=await page.evaluate(sampleCoverPixels,{source:`data:${mime};base64,${fs.readFileSync(file.path).toString('base64')}`,aspect});
+    const expected=precomputedExpected || await page.evaluate(sampleCoverPixels,{source:dataUrl,aspect});
+    const expectedMask=platform==='tencent'?precomputedMask:mime==='image/png'?await page.evaluate(sampleCoverOpaqueMask,{source:dataUrl,aspect}):null;
     const started=Date.now(),deadline=started+waitMs;let actual,matched=false;
     do{
-      assertRunning();actual=await imagePixels(await coverPreview(kind));matched=coverPixelsMatch(expected,actual);
+      assertRunning();actual=await imagePixels(await coverPreview(kind));matched=coverPixelsMatch(expected,actual,expectedMask);
       if(matched || Date.now()>=deadline)break;
       await page.waitForTimeout(200);
     }while(true);
@@ -743,7 +840,12 @@ function createNativePublisher({context,platform,entryPage,getPageDiagnostics=()
     const selection={declaration:job.declarationText?await visible(page.getByText(job.declarationText,{exact:true})).count():0,collection:target.collection.required?await visible(page.getByText(target.collection.name,{exact:true})).count():0};
     const omittedDeclaration=await readOmittedDeclaration(job);
     const schedule=scheduleControl?await scheduleControl.read(job):undefined;
-    const xhsVisibility=platform==='xiaohongshu'?clean(await visible(page.locator('.permission-card-select .d-select-description')).first().innerText().catch(()=>'')):undefined;
+    // Read optional controls immediately. Explicit visibility must still match at submission.
+    const xhsVisibility=platform==='xiaohongshu'?clean(await visible(page.locator('.permission-card-select .d-select-description')).evaluateAll(els=>els.length===1?els[0].innerText:'')):undefined;
+    if(platform==='xiaohongshu' && ['self','public','friends'].includes(job.settings.visibility)){
+      const expected={self:'仅自己可见',public:'公开可见',friends:'仅互关好友可见'}[job.settings.visibility];
+      if(xhsVisibility!==expected)throw new Error('小红书可见范围未能唯一核对，未提交。');
+    }
     return {url:page.url(),...copy,covers:Object.fromEntries(Object.entries(covers).map(([k,urls])=>[k,urls.map(normalizeCoverSource)])),video,settings,selection,...(schedule!==undefined?{schedule}:{}),...(xhsVisibility!==undefined?{visibility:xhsVisibility}:{}),...(omittedDeclaration?{declaration:omittedDeclaration}:{}),...(locationControl?{location:await locationControl.read()}:{})};
   }
   async function verify(job){
@@ -941,7 +1043,8 @@ function createNativePublisher({context,platform,entryPage,getPageDiagnostics=()
         });
         step('视频已交给平台，正在等待上传与转码。',20);
         await waitForVideoUpload({read:async()=>{
-          const state=await surface.read({mode:'native',before:beforeUpload});
+          if (platform==='tencent' && isLoginPage(ownedPage.url(),platform)) throw new Error('视频号已退回登录页，未提交。');
+          const state=await surface.read({mode:platform==='tencent'?'tencent':'native',before:beforeUpload});
           // 视频号可用本地预览播放；只有上传进度已结束且平台启用实际
           // 编辑入口，才允许该预览作为完成证据。单独出现预览不算完成。
           if(platform==='tencent' && state.previewOnly && !state.uploading && !state.failed && !state.lost){
@@ -992,7 +1095,18 @@ function createNativePublisher({context,platform,entryPage,getPageDiagnostics=()
         prepared={fingerprint:job.fingerprint,value:JSON.stringify(await readPrepared(job))};
         step('页面内容已回读，准备检查通过。',100);
         return {checks:Object.fromEntries(CHECK_KEYS.map(k=>[k,true])),evidence:{publishControl:publishControlEvidence,coverReadback,omittedDeclaration:await readOmittedDeclaration(job),...(locationControl?{location:await locationControl.read()}:{})}};
-      }catch(e){await diagnose(e);throw e;}
+      }catch(e){
+        if(platform==='tencent' && !stopped && !signal?.aborted){
+          if(ownedPage && !ownedPage.isClosed() && isLoginPage(ownedPage.url(),platform)){
+            e=new Error('视频号上传页已退回登录页。请在该账号的专属窗口重新扫码并核对身份，未提交，不会自动重传。');
+          }else if(['UPLOAD_STALLED','UPLOAD_WAIT_LIMIT','UPLOAD_FORM_NOT_READY','UPLOAD_PLATFORM_FAILED'].includes(e.code)){
+            const network=loadFailures.some(f=>/^https:\/\/(?:[a-z0-9-]+\.)*(?:qq\.com|myqcloud\.com)$/i.test(f.origin)
+              && /ERR_(?:TUNNEL_CONNECTION_FAILED|PROXY_CONNECTION_FAILED|CONTENT_LENGTH_MISMATCH|CONNECTION_RESET|INTERNET_DISCONNECTED|NETWORK_CHANGED|CONNECTION_TIMED_OUT)/.test(f.error));
+            if(network)e.message+=' 视频号同时出现网络请求失败，请检查网络或代理连接，再核对原窗口。';
+          }
+        }
+        await diagnose(e);throw e;
+      }
     },
     async submit(job,{beforeDispatch=async()=>{},afterDispatch=async()=>{}}={}){
       if(!canSubmit)throw new Error('此执行器没有发布权限。');

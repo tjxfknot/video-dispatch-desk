@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const {assertPreparedPage,normalizeCoverSource,coverPixelsMatch,listRecordEvidence,receiptVisibility,copyFillIssue,readEditorCopy,clearEditorCopy}=require('../app/core/douyin-publish-driver.cjs');
+const {assertPreparedPage,normalizeCoverSource,coverPixelsMatch,listRecordEvidence,receiptVisibility,copyFillIssue,readEditorCopy,clearEditorCopy,reconcileQuickCheckAfterCovers}=require('../app/core/douyin-publish-driver.cjs');
 
 test('自动回执区分本次记录和旧同名作品，按北京时间比较且保留分钟精度',()=>{
   const text='00:08\n合成任务\n2026年11月07日 12:00\n私密';
@@ -83,4 +83,20 @@ test('抖音简介框预填话题（2026-11-11 实测结构）：innerText 会�
   await clearEditorCopy(editor);
   assert.deepEqual(await readEditorCopy(editor),{description:'',tags:[]});
   assert.equal(copyFillIssue({title:'t',description:''},{title:'t',...await readEditorCopy(editor)}),'');
+});
+
+test('checks.covers 已通过像素与 CDN 核对时，平台快速检测滞后报横封面缺失不再卡住自动发布；低质问题仍需确认',()=>{
+  const job={coverMode:'custom',files:{portrait:{path:'/p.jpg'},landscape:{path:'/l.png'}}};
+  const stale={present:true,state:'advisory',percent:100,issues:['横封面缺失（与本任务已上传横封面矛盾）'],summary:'横封面缺失（与本任务已上传横封面矛盾）',requiresConfirmation:true};
+  const reconciled=reconcileQuickCheckAfterCovers(stale,{checks:{covers:true},job,rechecked:true});
+  assert.equal(reconciled.requiresConfirmation,false);
+  assert.equal(reconciled.overriddenByVerifiedCovers,true);
+  assert.match(reconciled.summary,/已重新检测/);
+
+  // 封面检查未通过时不得放行
+  assert.equal(reconcileQuickCheckAfterCovers(stale,{checks:{covers:false},job,rechecked:true}).requiresConfirmation,true);
+
+  // 含低质/黑屏等非封面缺失建议时仍须人工确认
+  const mixed={...stale,issues:['横封面缺失（与本任务已上传横封面矛盾）','平台提示封面质量异常']};
+  assert.equal(reconcileQuickCheckAfterCovers(mixed,{checks:{covers:true},job,rechecked:true}).requiresConfirmation,true);
 });
